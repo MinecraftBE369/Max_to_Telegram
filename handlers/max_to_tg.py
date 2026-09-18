@@ -21,8 +21,6 @@ logger = logging.getLogger(__name__)
 # (в main.py подключается через max_client.include_router(max_router))
 max_router = ClientRouter()
 
-# Множество для хранения ID уже обработанных сообщений MAX (защита от дублей)
-PROCESSED_MSG_IDS: set[tuple[int, int | str]] = set()
 
 def filter_chats(message: Message) -> bool:
     """
@@ -58,17 +56,6 @@ async def main(message: Message, client: Client):
     из TARGET_CHATS и пересылает его (текст + вложения) в тему Telegram-группы,
     указанную в config (TG_GROUP_ID / TG_THEME_ID).
     """
-    # --- ДЕДУПЛИКАЦИЯ ---
-    msg_key = (message.chat_id, message.id)
-    if msg_key in PROCESSED_MSG_IDS:
-        logger.info(f"Дубликат события MAX для сообщения {msg_key}, пропущен.")
-        return
-    PROCESSED_MSG_IDS.add(msg_key)
-
-    # Очищаем сет при разрастании, чтобы не забивать ОЗУ при долгой работе 24/7
-    if len(PROCESSED_MSG_IDS) > 2000:
-        PROCESSED_MSG_IDS.clear()
-
     # Инфо о чате MAX нужно для заголовка пересылаемого сообщения (chat_info.title)
     chat_info = await client.get_chat(message.chat_id)
 
