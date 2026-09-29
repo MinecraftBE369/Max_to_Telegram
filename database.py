@@ -53,6 +53,28 @@ class AuraDailyLimit(Base):
     given = Column(Integer, default=0)  # сколько ауры уже выдано (+aura) сегодня
     taken = Column(Integer, default=0)  # сколько ауры уже снято (-aura) сегодня
 
+class MessageMap(Base):
+    """
+    Связь сообщения MAX с сообщениями, которые бот отправил в Telegram.
+    Нужна, чтобы при редактировании сообщения в MAX отредактировать его копию в TG.
+    """
+    __tablename__ = "message_map"
+    __table_args__ = (
+        UniqueConstraint("max_chat_id", "max_message_id", name="uq_message_map_max"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    max_chat_id = Column(String, nullable=False)
+    max_message_id = Column(String, nullable=False)
+
+    tg_text_msg_id = Column(Integer, nullable=True)     # id TG-сообщения с обычным текстом (если текст ушёл отдельно)
+    tg_caption_msg_id = Column(Integer, nullable=True)  # id TG-сообщения (медиа), у которого текст в подписи
+
+    # Данные для пересборки текста при редактировании
+    chat_title = Column(String, nullable=True)
+    sender_name = Column(String, nullable=True)
+    forward_block = Column(Text, nullable=True)         # готовый HTML-блок "Переслано от ..."
+
 
 # Асинхронный движок SQLAlchemy. Драйвер "aiosqlite" — асинхронная обёртка
 # над sqlite3, без него create_async_engine с sqlite не заработает.
