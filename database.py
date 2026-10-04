@@ -1,10 +1,29 @@
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
-from sqlalchemy import BigInteger, Boolean, Column, Date, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
+
+
+def _utcnow() -> datetime:
+    """
+    Текущее UTC-время без tzinfo (SQLite не хранит часовые пояса).
+    Замена устаревшему datetime.utcnow().
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class User(Base):
@@ -24,14 +43,16 @@ class Homework(Base):
     subject = Column(String, nullable=False)
     text = Column(Text, nullable=True)
     due_date = Column(DateTime, nullable=True)
-    is_active = Column(Boolean, default=True)  # True — актуальное ДЗ, False — сделано / архивировано
+    # True — актуальное ДЗ, False — сделано / архивировано
+    is_active = Column(Boolean, default=True)
 
-    # Хранение медиафайлов (для пересылки/повторной отправки в Telegram)
+    # Хранение медиафайлов (для повторной отправки в Telegram)
     media_id = Column(String, nullable=True)    # Telegram file_id
-    media_type = Column(String, nullable=True)  # 'photo', 'video', 'document', 'voice'
+    # 'photo', 'video', 'document', 'voice', 'audio'
+    media_type = Column(String, nullable=True)
 
-    # Дата и время создания записи (автоматически ставит текущий UTC timestamp)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    # Дата и время создания записи (UTC)
+    created_at = Column(DateTime, default=_utcnow)
 
 
 class AuraDailyLimit(Base):
@@ -42,52 +63,69 @@ class AuraDailyLimit(Base):
     """
     __tablename__ = "aura_daily_limit"
     __table_args__ = (
-        # у одного пользователя может быть только одна запись на конкретную дату
-        UniqueConstraint("user_id", "date", name="uq_aura_daily_limit_user_date"),
+        # у одного пользователя только одна запись на конкретную дату
+        UniqueConstraint(
+            "user_id", "date", name="uq_aura_daily_limit_user_date"
+        ),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(BigInteger, nullable=False)  # тот, кто выдаёт/снимает ауру
-    date = Column(Date, nullable=False)            # день (по МСК), за который считается лимит
+    # тот, кто выдаёт/снимает ауру
+    user_id = Column(BigInteger, nullable=False)
+    # день (по МСК), за который считается лимит
+    date = Column(Date, nullable=False)
 
-    given = Column(Integer, default=0)  # сколько ауры уже выдано (+aura) сегодня
-    taken = Column(Integer, default=0)  # сколько ауры уже снято (-aura) сегодня
+    given = Column(Integer, default=0)  # выдано (+aura) сегодня
+    taken = Column(Integer, default=0)  # снято (-aura) сегодня
+
 
 class MessageMap(Base):
     """
     Связь сообщения MAX с сообщениями, которые бот отправил в Telegram.
-    Нужна, чтобы при редактировании сообщения в MAX отредактировать его копию в TG.
+    Нужна, чтобы при редактировании сообщения в MAX отредактировать его
+    копию в TG.
     """
     __tablename__ = "message_map"
     __table_args__ = (
-        UniqueConstraint("max_chat_id", "max_message_id", name="uq_message_map_max"),
+        UniqueConstraint(
+            "max_chat_id", "max_message_id", name="uq_message_map_max"
+        ),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     max_chat_id = Column(String, nullable=False)
     max_message_id = Column(String, nullable=False)
 
-    tg_text_msg_id = Column(Integer, nullable=True)     # id TG-сообщения с обычным текстом (если текст ушёл отдельно)
-    tg_caption_msg_id = Column(Integer, nullable=True)  # id TG-сообщения (медиа), у которого текст в подписи
+    # id TG-сообщения с обычным текстом (если текст ушёл отдельно)
+    tg_text_msg_id = Column(Integer, nullable=True)
+    # id TG-сообщения (медиа), у которого текст в подписи
+    tg_caption_msg_id = Column(Integer, nullable=True)
 
     # Данные для пересборки текста при редактировании
     chat_title = Column(String, nullable=True)
     sender_name = Column(String, nullable=True)
-    forward_block = Column(Text, nullable=True)         # готовый HTML-блок "Переслано от ..."
+    # готовый HTML-блок "Переслано от ..."
+    forward_block = Column(Text, nullable=True)
 
+
+# Путь к БД считаем от расположения этого файла, а не от текущей папки
+# запуска — иначе при старте из другого каталога создастся новая пустая БД.
+DB_PATH = Path(__file__).resolve().parent / "database.db"
 
 # Асинхронный движок SQLAlchemy. Драйвер "aiosqlite" — асинхронная обёртка
-# над sqlite3, без него create_async_engine с sqlite не заработает.
-# Установить: pip install aiosqlite
-engine = create_async_engine("sqlite+aiosqlite:///database.db")
+# над sqlite3. timeout увеличен, т.к. TG- и MAX-части могут работать
+# отдельными процессами и писать в один файл (иначе "database is locked").
+engine = create_async_engine(
+    f"sqlite+aiosqlite:///{DB_PATH}",
+    connect_args={"timeout": 30},
+)
 
-# async_sessionmaker вместо обычного sessionmaker — фабрика асинхронных сессий.
-# expire_on_commit=False — чтобы после commit() можно было спокойно читать
+# expire_on_commit=False — чтобы после commit() можно было читать
 # атрибуты объекта (например hw.id), не обращаясь снова к БД.
 Session = async_sessionmaker(bind=engine, expire_on_commit=False)
 
 
-async def init_db():
-    """Создаёт таблицы в БД. Полноценная async-функция, вызывать с await."""
+async def init_db() -> None:
+    """Создаёт таблицы в БД. Вызывать с await."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

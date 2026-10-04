@@ -1,14 +1,16 @@
+import html
 import logging
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message
 from sqlalchemy import select
 
-from config import ADMINS, TG_GROUP_ID, TG_THEME_ID
+from config import ADMINS, TG_GROUP_ID, TG_THEME_ID, TIMEZONE
 from database import Homework, Session
 
 logger = logging.getLogger(__name__)
@@ -17,6 +19,19 @@ router = Router()
 
 # Формат, в котором пользователь вводит дату сдачи ДЗ
 DATE_FORMAT = "%d.%m.%Y"
+DATE_HINT = "ДД.ММ.ГГГГ, например 07.09.2026"
+
+CAPTION_LIMIT = 1024    # лимит Telegram на подпись к медиа
+HW_TEXT_LIMIT = 3500    # обрезаем текст ДЗ, чтобы влезть в 4096 символов
+
+# тип вложения -> (метод бота, имя аргумента с файлом)
+MEDIA_SENDERS = {
+    "photo": ("send_photo", "photo"),
+    "video": ("send_video", "video"),
+    "voice": ("send_voice", "voice"),
+    "audio": ("send_audio", "audio"),
+    "document": ("send_document", "document"),
+}
 
 HELP_TEXT = (
     "<b>Команды для работы с домашними заданиями:</b>\n\n"
@@ -24,27 +39,48 @@ HELP_TEXT = (
     "/hw_view {id} — показать ДЗ по его id\n"
     "/hw_view_all — показать вообще все ДЗ из базы\n"
     "/hw_add — добавить новое ДЗ (пошагово спрошу предмет, затем текст "
-    "с вложением одним сообщением, и дату сдачи)\n"
-    "/hw_active {id} true/false — включить/выключить (сдано) ДЗ [только админы]\n"
-    "/hw_send {id} — принудительно отправить ДЗ в группу\n"
+    "с вложением одним сообщением, и дату сдачи) [только админы]\n"
+    "/hw_active {id} true/false — включить/выключить (сдано) ДЗ "
+    "[только админы]\n"
+    "/hw_send {id} — принудительно отправить ДЗ в группу [только админы]\n"
     "/cancel — отменить текущее добавление ДЗ\n\n"
-    "Формат даты для /hw_add: ДД.ММ.ГГГГ, например 07.09.2026"
+    f"Формат даты для /hw_add: {DATE_HINT}"
 )
 
 
 def is_admin(user_id: int) -> bool:
-    """Проверка, что пользователь есть в списке администраторов из config.py"""
+    """Проверка, что пользователь есть в списке администраторов."""
     return user_id in ADMINS
+
+
+def message_is_from_admin(message: Message) -> bool:
+    """То же, но по сообщению (у from_user может быть None)."""
+    return message.from_user is not None and is_admin(message.from_user.id)
+
+
+def thread_id_of(message: Message) -> int | None:
+    """
+    id темы, только если сообщение действительно написано в теме форума.
+    В обычных супергруппах message_thread_id тоже бывает заполнен (у
+    ответов), но отправка в такой "тред" даёт ошибку thread not found.
+    """
+    return message.message_thread_id if message.is_topic_message else None
 
 
 def format_homework_full(hw: Homework) -> str:
     """Полная карточка ДЗ — для /hw_view и рассылки."""
     status = "✅ активно" if hw.is_active else "❌ сдано / архив"
     due = hw.due_date.strftime(DATE_FORMAT) if hw.due_date else "не указана"
+
+    body = hw.text or "-"
+    if len(body) > HW_TEXT_LIMIT:
+        body = body[:HW_TEXT_LIMIT] + "…"
+
+    # Текст и предмет вводят пользователи — экранируем для HTML
     return (
         f"<b>Домашнее задание #{hw.id}</b>\n"
-        f"Предмет: {hw.subject}\n"
-        f"Задание: {hw.text or '-'}\n"
+        f"Предмет: {html.escape(hw.subject)}\n"
+        f"Задание: {html.escape(body)}\n"
         f"Сдать до: {due}\n"
         f"Статус: {status}"
     )
@@ -54,82 +90,57 @@ def format_homework_short(hw: Homework) -> str:
     """Короткая строка для /hw_view_all — чтобы не заспамить список."""
     status_emoji = "✅" if hw.is_active else "❌"
     due = hw.due_date.strftime(DATE_FORMAT) if hw.due_date else "—"
-    return f"{status_emoji} <b>#{hw.id}</b> | {hw.subject} | до {due}"
+    return (
+        f"{status_emoji} <b>#{hw.id}</b> | "
+        f"{html.escape(hw.subject)} | до {due}"
+    )
 
 
 async def deliver_homework(
-    bot,
+    bot: Bot,
     hw: Homework,
     chat_id: int,
     message_thread_id: int | None = None,
 ) -> None:
     """
     Единая точка отправки ДЗ в Telegram (текст + вложение, если есть).
-    Используется и в /hw_send, и в /hw_view, и в фоновой рассылке по расписанию,
-    чтобы логика отправки не дублировалась в трёх местах.
+    Используется и в /hw_send, и в /hw_view, и в фоновой рассылке, чтобы
+    логика отправки не дублировалась.
     """
     text = format_homework_full(hw)
+    target = {"chat_id": chat_id, "message_thread_id": message_thread_id}
 
-    # Если к ДЗ прикреплён файл — отправляем его нужным методом,
-    # используя сохранённый file_id (повторно скачивать с диска не нужно,
-    # Telegram сам возьмёт файл по id из своего облака).
-    if hw.media_id and hw.media_type:
+    sender = MEDIA_SENDERS.get(hw.media_type) if hw.media_id else None
+    if sender:
+        method_name, arg_name = sender
+        # Подпись к медиа ограничена 1024 символами: если карточка не
+        # влезает, отправляем вложение без подписи, а текст — отдельно.
+        caption_fits = len(text) <= CAPTION_LIMIT
         try:
-            if hw.media_type == "photo":
-                await bot.send_photo(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    photo=hw.media_id,
-                    caption=text,
-                    parse_mode="HTML",
-                )
-                return
-            elif hw.media_type == "video":
-                await bot.send_video(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    video=hw.media_id,
-                    caption=text,
-                    parse_mode="HTML",
-                )
-                return
-            elif hw.media_type == "voice":
-                await bot.send_voice(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    voice=hw.media_id,
-                    caption=text,
-                    parse_mode="HTML",
-                )
-                return
-            elif hw.media_type == "document":
-                await bot.send_document(
-                    chat_id=chat_id,
-                    message_thread_id=message_thread_id,
-                    document=hw.media_id,
-                    caption=text,
-                    parse_mode="HTML",
-                )
-                return
+            await getattr(bot, method_name)(
+                **target,
+                **{arg_name: hw.media_id},
+                caption=text if caption_fits else None,
+            )
         except Exception as e:
-            # Если file_id вдруг протух или Telegram не смог его отдать —
-            # не молчим, а хотя бы отправляем текст, чтобы ДЗ не потерялось.
-            logger.error(f"Не удалось отправить вложение к ДЗ #{hw.id}: {e}")
+            # Если file_id протух или Telegram не смог его отдать — не
+            # молчим, а отправляем хотя бы текст, чтобы ДЗ не потерялось.
+            logger.error("Не удалось отправить вложение к ДЗ #%s: %s",
+                         hw.id, e)
+        else:
+            if not caption_fits:
+                await bot.send_message(**target, text=text)
+            return
 
-    # Вложения нет (или отправка вложения не удалась) — просто текст
-    await bot.send_message(
-        chat_id=chat_id,
-        message_thread_id=message_thread_id,
-        text=text,
-        parse_mode="HTML",
-    )
+    # Вложения нет (или его отправка не удалась) — просто текст
+    await bot.send_message(**target, text=text)
 
 
 # ---------------------------------------------------------------------------
 # /hw — подсказка по командам
 # ---------------------------------------------------------------------------
 @router.message(Command("hw"))
-async def cmd_hw_help(message: Message):
+async def cmd_hw_help(message: Message) -> None:
     await message.reply(HELP_TEXT)
 
 
@@ -137,10 +148,12 @@ async def cmd_hw_help(message: Message):
 # /hw_view {id} — одно ДЗ по id
 # ---------------------------------------------------------------------------
 @router.message(Command("hw_view"))
-async def cmd_hw_view(message: Message):
-    args = message.text.split(maxsplit=1)
+async def cmd_hw_view(message: Message) -> None:
+    args = (message.text or "").split(maxsplit=1)
     if len(args) < 2 or not args[1].strip().isdigit():
-        await message.reply("⚠️ Использование: /hw_view {id}, например: /hw_view 3")
+        await message.reply(
+            "⚠️ Использование: /hw_view {id}, например: /hw_view 3"
+        )
         return
 
     hw_id = int(args[1].strip())
@@ -152,13 +165,13 @@ async def cmd_hw_view(message: Message):
         await message.reply(f"ДЗ с id {hw_id} не найдено.")
         return
 
-    # Отправляем карточку ДЗ (с вложением, если оно есть) прямо туда,
-    # откуда пришла команда
+    # Отправляем карточку ДЗ (с вложением, если есть) туда, откуда пришла
+    # команда
     await deliver_homework(
         message.bot,
         hw,
         chat_id=message.chat.id,
-        message_thread_id=message.message_thread_id,
+        message_thread_id=thread_id_of(message),
     )
 
 
@@ -166,7 +179,7 @@ async def cmd_hw_view(message: Message):
 # /hw_view_all — все ДЗ разом (короткий список)
 # ---------------------------------------------------------------------------
 @router.message(Command("hw_view_all"))
-async def cmd_hw_view_all(message: Message):
+async def cmd_hw_view_all(message: Message) -> None:
     async with Session() as session:
         result = await session.execute(
             select(Homework).order_by(Homework.due_date.asc())
@@ -178,14 +191,16 @@ async def cmd_hw_view_all(message: Message):
         return
 
     # Telegram режет сообщения примерно на 4096 символов —
-    # на всякий случай режем список на пачки заранее
-    MAX_CHUNK_LEN = 3500
+    # заранее делим список на пачки
+    max_chunk_len = 3500
+    header = "<b>Список всех ДЗ:</b>\n\n"
     chunks: list[str] = []
-    current = "<b>Список всех ДЗ:</b>\n\n"
+    current = header
 
     for hw in all_hw:
         line = format_homework_short(hw) + "\n"
-        if len(current) + len(line) > MAX_CHUNK_LEN:
+        # `current != ""` — чтобы не отправить пустую пачку
+        if current and len(current) + len(line) > max_chunk_len:
             chunks.append(current)
             current = ""
         current += line
@@ -194,7 +209,7 @@ async def cmd_hw_view_all(message: Message):
         chunks.append(current)
 
     for chunk in chunks:
-        await message.answer(chunk, parse_mode="HTML")
+        await message.answer(chunk)
 
 
 # ---------------------------------------------------------------------------
@@ -202,13 +217,14 @@ async def cmd_hw_view_all(message: Message):
 # ---------------------------------------------------------------------------
 class AddHomeworkStates(StatesGroup):
     waiting_subject = State()
-    waiting_text_and_media = State()  # текст ДЗ и вложение (если есть) — одним сообщением
+    # текст ДЗ и вложение (если есть) — одним сообщением
+    waiting_text_and_media = State()
     waiting_date = State()
 
 
 @router.message(Command("cancel"), StateFilter("*"))
-async def cmd_cancel(message: Message, state: FSMContext):
-    """Отмена текущего диалога добавления ДЗ (работает в любом состоянии FSM)."""
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    """Отмена текущего диалога добавления ДЗ (в любом состоянии FSM)."""
     current_state = await state.get_state()
     if current_state is None:
         # пользователь не в процессе диалога — отменять нечего
@@ -218,7 +234,11 @@ async def cmd_cancel(message: Message, state: FSMContext):
 
 
 @router.message(Command("hw_add"))
-async def cmd_hw_add_start(message: Message, state: FSMContext):
+async def cmd_hw_add_start(message: Message, state: FSMContext) -> None:
+    if not message_is_from_admin(message):
+        await message.reply("⛔ Эта команда доступна только администраторам.")
+        return
+
     await state.set_state(AddHomeworkStates.waiting_subject)
     await message.answer(
         "Добавляем новое ДЗ 📚\n\nПо какому предмету задано ДЗ?\n\n"
@@ -227,7 +247,7 @@ async def cmd_hw_add_start(message: Message, state: FSMContext):
 
 
 @router.message(AddHomeworkStates.waiting_subject)
-async def hw_add_subject(message: Message, state: FSMContext):
+async def hw_add_subject(message: Message, state: FSMContext) -> None:
     if not message.text:
         await message.reply("Введи название предмета текстом, пожалуйста.")
         return
@@ -236,24 +256,25 @@ async def hw_add_subject(message: Message, state: FSMContext):
     await state.set_state(AddHomeworkStates.waiting_text_and_media)
     await message.answer(
         "Что нужно сделать? Пришли текст задания.\n\n"
-        "Если к ДЗ нужно приложить фото/видео/файл/голосовое — "
-        "отправь его этим же сообщением, а текст задания укажи как подпись к нему."
+        "Если к ДЗ нужно приложить фото/видео/файл/аудио/голосовое — "
+        "отправь его этим же сообщением, а текст задания укажи как подпись "
+        "к нему (у голосовых подпись не нужна)."
     )
 
 
 @router.message(AddHomeworkStates.waiting_text_and_media)
-async def hw_add_text_and_media(message: Message, state: FSMContext):
+async def hw_add_text_and_media(message: Message, state: FSMContext) -> None:
     """
     Текст ДЗ и вложение приходят одним сообщением:
     - если вложения нет — текст задания берём из message.text;
-    - если вложение есть — текст задания это подпись к нему (message.caption),
-      а id и тип вложения запоминаем, чтобы потом переслать без повторного скачивания.
+    - если вложение есть — текст задания это подпись (message.caption),
+      а id и тип вложения запоминаем для повторной отправки.
     """
     media_id = None
     media_type = None
 
     if message.photo:
-        # у фото несколько размеров, берём последний (самое большое качество)
+        # у фото несколько размеров, берём последний (лучшее качество)
         media_id = message.photo[-1].file_id
         media_type = "photo"
     elif message.video:
@@ -263,17 +284,20 @@ async def hw_add_text_and_media(message: Message, state: FSMContext):
         media_id = message.voice.file_id
         media_type = "voice"
     elif message.audio:
+        # file_id аудио нельзя отправить как voice — храним как audio
         media_id = message.audio.file_id
-        media_type = "voice"
+        media_type = "audio"
     elif message.document:
         media_id = message.document.file_id
         media_type = "document"
 
-    # текст задания: если есть вложение — берём подпись к нему, иначе обычный текст
-    homework_text = (message.caption if media_id else message.text)
+    # текст задания: при наличии вложения — подпись к нему, иначе текст
+    homework_text = message.caption if media_id else message.text
     homework_text = homework_text.strip() if homework_text else ""
 
-    if not homework_text:
+    # У голосовых сообщений в Telegram не бывает подписи, поэтому для них
+    # пустой текст допустим.
+    if not homework_text and media_type != "voice":
         if media_id:
             await message.reply(
                 "К вложению нужна подпись с текстом задания. "
@@ -281,27 +305,37 @@ async def hw_add_text_and_media(message: Message, state: FSMContext):
             )
         else:
             await message.reply(
-                "Опиши задание текстом (или пришли вложение с подписью), пожалуйста."
+                "Опиши задание текстом (или пришли вложение с подписью), "
+                "пожалуйста."
             )
         return
 
-    await state.update_data(text=homework_text, media_id=media_id, media_type=media_type)
+    await state.update_data(
+        text=homework_text, media_id=media_id, media_type=media_type
+    )
     await state.set_state(AddHomeworkStates.waiting_date)
     await message.answer(
-        f"До какой даты нужно сдать ДЗ?\nФормат: {DATE_FORMAT.replace('%d', 'ДД').replace('%m', 'ММ').replace('%Y', 'ГГГГ')}, "
-        "например 07.09.2026"
+        f"До какой даты нужно сдать ДЗ?\nФормат: {DATE_HINT}"
     )
 
 
 @router.message(AddHomeworkStates.waiting_date)
-async def hw_add_date(message: Message, state: FSMContext):
+async def hw_add_date(message: Message, state: FSMContext) -> None:
     raw_date = (message.text or "").strip()
     try:
         due_date = datetime.strptime(raw_date, DATE_FORMAT)
     except ValueError:
         await message.reply(
-            "Не могу разобрать дату 😕 Пришли её в формате ДД.ММ.ГГГГ, "
-            "например 07.09.2026"
+            f"Не могу разобрать дату 😕 Пришли её в формате {DATE_HINT}"
+        )
+        return
+
+    # Дату в прошлом отклоняем: по ней ДЗ никогда не попадёт в рассылку
+    # (чаще всего это опечатка в годе)
+    today = datetime.now(ZoneInfo(TIMEZONE)).date()
+    if due_date.date() < today:
+        await message.reply(
+            "Эта дата уже прошла 😕 Пришли дату сдачи не раньше сегодняшней."
         )
         return
 
@@ -318,13 +352,15 @@ async def hw_add_date(message: Message, state: FSMContext):
         )
         session.add(hw)
         await session.commit()
-        await session.refresh(hw)  # чтобы получить сгенерированный id до закрытия сессии
+        # чтобы получить сгенерированный id до закрытия сессии
+        await session.refresh(hw)
         hw_id = hw.id
 
     await state.clear()
     await message.answer(
-        f"✅ ДЗ #{hw_id} по предмету «{data['subject']}» успешно добавлено!\n"
-        f"Напомню о нём в чате за день до срока сдачи."
+        f"✅ ДЗ #{hw_id} по предмету «{html.escape(data['subject'])}» "
+        "успешно добавлено!\n"
+        "Напомню о нём в чате за день до срока сдачи."
     )
 
 
@@ -332,13 +368,17 @@ async def hw_add_date(message: Message, state: FSMContext):
 # /hw_active {id} true/false — включить/выключить ДЗ вручную (только админы)
 # ---------------------------------------------------------------------------
 @router.message(Command("hw_active"))
-async def cmd_hw_active(message: Message):
-    if not is_admin(message.from_user.id):
+async def cmd_hw_active(message: Message) -> None:
+    if not message_is_from_admin(message):
         await message.reply("⛔ Эта команда доступна только администраторам.")
         return
 
-    args = message.text.split()
-    if len(args) != 3 or not args[1].isdigit() or args[2].lower() not in ("true", "false"):
+    args = (message.text or "").split()
+    if (
+        len(args) != 3
+        or not args[1].isdigit()
+        or args[2].lower() not in ("true", "false")
+    ):
         await message.reply(
             "⚠️ Использование: /hw_active {id} true/false\n"
             "Например: /hw_active 5 false"
@@ -364,8 +404,13 @@ async def cmd_hw_active(message: Message):
 # /hw_send {id} — принудительно отправить ДЗ в группу (только админы)
 # ---------------------------------------------------------------------------
 @router.message(Command("hw_send"))
-async def cmd_hw_send(message: Message):
-    args = message.text.split()
+async def cmd_hw_send(message: Message) -> None:
+    # Раньше проверки прав здесь не было, хотя команда админская
+    if not message_is_from_admin(message):
+        await message.reply("⛔ Эта команда доступна только администраторам.")
+        return
+
+    args = (message.text or "").split()
     if len(args) != 2 or not args[1].isdigit():
         await message.reply("⚠️ Использование: /hw_send {id}")
         return
@@ -379,5 +424,7 @@ async def cmd_hw_send(message: Message):
         await message.reply(f"ДЗ с id {hw_id} не найдено.")
         return
 
-    await deliver_homework(message.bot, hw, chat_id=TG_GROUP_ID, message_thread_id=TG_THEME_ID)
+    await deliver_homework(
+        message.bot, hw, chat_id=TG_GROUP_ID, message_thread_id=TG_THEME_ID
+    )
     await message.reply(f"✅ ДЗ #{hw_id} отправлено в группу.")
